@@ -215,7 +215,7 @@ class MCPClient:
             "capabilities": {},
             "clientInfo": {
                 "name": "CBHCLI",
-                "version": "5.5.6"
+                "version": "5.5.7"
             }
         })
     
