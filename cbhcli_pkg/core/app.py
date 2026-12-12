@@ -1,8 +1,9 @@
 """主应用 - CBHCLIApp"""
 import os
+import sys
 import json
-import threading
 import time
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -306,6 +307,9 @@ class CBHCLIApp:
     
     def __init__(self):
         """初始化应用"""
+        # 全屏模式（P4）运行时状态
+        self._fs_ui = None
+        self._current_ai_handler = None
         self._init_config()
         self._init_tools()
         self._init_vector_store()
@@ -819,7 +823,8 @@ class CBHCLIApp:
                 # v5.3.1+（问题7）：记录会话工作空间（当前目录），
                 # Web 侧边栏按工作空间分类展示
                 self.session_history.save_session(
-                    ctx_msgs, self.session.id, workspace=os.getcwd())
+                    ctx_msgs, self.session.id, workspace=os.getcwd(),
+                    display_messages=self.session.get_display_messages())
             except Exception:
                 pass
         
@@ -886,7 +891,16 @@ class CBHCLIApp:
             compression_ratio=self.current_agent_config.context_limit_ratio or DEFAULT_COMPRESSION_RATIO,
             tools_schema_tokens=tools_schema_tokens
         )
-    
+
+        # 全屏模式：新会话 → 另起一份 transcript（S-11）
+        try:
+            if getattr(self, "_fs_ui", None) is not None:
+                self._fs_ui.start_transcript(
+                    self._transcript_path()
+                    if getattr(self, "autosave_history", True) else None)
+        except Exception:
+            pass
+
     def _update_system_prompt(self):
         """原地更新当前会话的系统提示词（不重置会话，保留对话历史）
         
@@ -1306,7 +1320,10 @@ class CBHCLIApp:
             handler.agent_name = target_agent
             # v5.3.1（QQ并发修复）：注入中断事件——CLI 端 Ctrl+C 置位后，
             # 流式循环/工具循环检测点抛 KeyboardInterrupt 立即中止本任务
-            handler.interrupt_event = app_ref._qq_interrupt
+            # （5.5.7 适配：AIHandler 中断机制已重构为 abort_event/_check_abort，
+            #  此处直接复用 app 级共享的 _qq_interrupt 事件，与 CLI 端
+            #  _request_interrupt_qq / 同人新消息接管中断共用同一事件源）
+            handler.abort_event = app_ref._qq_interrupt
             # 注入备用主模型列表（与 CLI handler 保持一致）
             from cbhcli_pkg.config.global_config import GlobalConfig
             gc = GlobalConfig()
@@ -1435,7 +1452,6 @@ class CBHCLIApp:
         
         return handle_qq_message
     
-
     def _compress_context(self, instructions: str = "") -> bool:
         """压缩上下文
 
@@ -1476,7 +1492,44 @@ class CBHCLIApp:
                     print("压缩失败")
     
     def run(self):
-        """主运行循环"""
+        """主运行循环（P1：按 CBHCLI_UI 安装输出 SINK，见契约 §12）
+
+        - `CBHCLI_UI=sink`：安装**透传** SINK（输出字节不变，用于验证代理本身）
+        - 其它值（含默认 `legacy`）：不安装，行为与改造前完全一致
+        """
+        from cbhcli_pkg.core.ui.sink import install, ui_mode, uninstall
+
+        # v5.5.2：进入界面前实测终端 emoji 渲染宽度（xterm.js=1，多数终端=2），
+        # 使 prompt_toolkit 差分重绘的光标跟踪与终端实际一致——否则行内失配
+        # 会导致滚动条多重残影/双轨道/文字尾巴错乱（用户实测 JupyterLab 终端）。
+        try:
+            import sys as _sys
+            if _sys.stdout.isatty() and _sys.stdin.isatty():
+                from cbhcli_pkg.core.text_width import probe_emoji_width
+                probe_emoji_width()
+        except Exception:
+            pass
+
+        mode = ui_mode()
+        if mode == "fullscreen":
+            # H-07：非 TTY / TERM=dumb 自动回退内联模式
+            if self._can_use_fullscreen():
+                self._run_fullscreen()
+            else:
+                self._run_inner()
+            return
+        if mode != "sink":
+            self._run_inner()
+            return
+
+        install()
+        try:
+            self._run_inner()
+        finally:
+            uninstall()
+
+    def _run_inner(self):
+        """主运行循环（原实现，P1 未改动）"""
         self._show_welcome()
         
         while True:
@@ -1516,7 +1569,7 @@ class CBHCLIApp:
                 if output:
                     print(f"\n{output}\n")
                     continue
-
+                
                 # 处理AI请求
                 if self.llm_client and self.session:
                     # 认证拦截（v5.4.0）：未登录/凭据失效时不允许发起对话，
@@ -1546,6 +1599,204 @@ class CBHCLIApp:
                 print(f"\n错误: {str(e)}{C_RESET}")
                 continue
 
+    # ------------------------------------------------------------------
+    #  全屏模式（P4：真实 app 接线）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _can_use_fullscreen() -> bool:
+        """全屏模式前置条件（契约 H-07）：真实 TTY 且 TERM 不是 dumb"""
+        try:
+            if not sys.stdout.isatty() or not sys.stdin.isatty():
+                return False
+        except Exception:
+            return False
+        if (os.environ.get("TERM") or "").strip().lower() == "dumb":
+            return False
+        return True
+
+    def _transcript_path(self) -> str:
+        """transcript 文件路径（契约 S-11）"""
+        agent = self.current_agent_name or "main"
+        sid = (getattr(self.session, "id", "") or "nosession")[:8]
+        base = Path.home() / ".cbhcli" / "agents" / agent / "history" / "transcripts"
+        return str(base / f"{time.strftime('%Y%m%d-%H%M%S')}_{sid}.log")
+
+    def _run_fullscreen(self):
+        """全屏会话入口（CBHCLI_UI=fullscreen）"""
+        import asyncio
+
+        from cbhcli_pkg.core.input_box import CHAT_INPUT_STYLE_DICT
+        from cbhcli_pkg.core.ui.shell import FullScreenUI
+
+        ui = FullScreenUI(
+            status_provider=self._chat_input._build_toolbar,
+            key_bindings=self._chat_input._bindings,
+            completer=self._chat_input._completer,
+            style_dict=CHAT_INPUT_STYLE_DICT,
+        )
+        ui.on_interrupt = lambda: self._fs_on_interrupt(ui)
+        self._fs_ui = ui
+        try:
+            asyncio.run(self._fs_main(ui))
+        finally:
+            self._fs_ui = None
+
+    def _fs_on_interrupt(self, ui):
+        """全屏模式的 Ctrl+C（契约 K-17）
+
+        - 请求进行中：协作式中止 + 中断当前工具；
+        - 空闲：清空输入并打印中断提示（与 K-09 一致）。
+
+        v5.3.1（QQ移植）：有正在运行的 QQ Bot 任务时，Ctrl+C 同样请求
+        中断它（QQ 回调 handler 与 CLI 共享 _qq_interrupt 事件，置位后
+        其 abort 检查点即抛 KeyboardInterrupt）——与主循环的
+        _request_interrupt_qq 语义保持一致。
+        """
+        if os.environ.get("CBHCLI_FS_DEBUG"):
+            print(f"[fs] interrupt busy={ui.busy}", file=sys.stderr, flush=True)
+        if ui.busy:
+            handler = getattr(self, "_current_ai_handler", None)
+            if handler is not None:
+                try:
+                    handler.abort()
+                except Exception:
+                    pass
+            try:
+                self.tool_executor.interrupt_current()
+            except Exception:
+                pass
+            # 若本条 CLI 请求正阻塞等待会话锁（QQ 任务运行中），
+            # Ctrl+C 同时请求中断 QQ 任务，使其尽快让出锁
+            self._request_interrupt_qq()
+        else:
+            # 空闲时 Ctrl+C 也可中断后台运行的 QQ Bot 任务
+            if self._request_interrupt_qq():
+                ui.invalidate()
+                return
+            try:
+                ui.buffer.reset()
+            except Exception:
+                pass
+            print(f"\n\n{C_DIM}操作被中断。输入 'quit' 退出。{C_RESET}")
+        ui.invalidate()
+
+    async def _fs_main(self, ui):
+        """全屏主循环：UI 在事件循环，请求/命令在工作线程"""
+        import asyncio
+
+        from cbhcli_pkg.core import prompt_utils
+        from cbhcli_pkg.core.ui.shell import set_active_ui
+
+        loop = asyncio.get_running_loop()
+        ui.install_sink()
+        set_active_ui(ui)
+        # transcript（S-11）：--no-save 时关闭
+        try:
+            if getattr(self, "autosave_history", True):
+                ui.start_transcript(self._transcript_path())
+        except Exception:
+            pass
+        # 交互式提问：优先应用内模态（P5b）；SUSPEND 保留为 getpass 等兜底
+        prompt_utils.set_modal_hook(ui.ask_text_sync)
+        prompt_utils.set_suspend_hook(ui.suspend_run_sync)
+
+        app_task = asyncio.create_task(ui.app.run_async())
+        # app 自行退出（Ctrl+D / Esc 等）时唤醒会话循环，避免它永远等输入
+        app_task.add_done_callback(lambda _t: ui.close_input())
+        try:
+            while not ui.app.is_running:
+                await asyncio.sleep(0.01)
+            try:
+                ui.after_start()
+            except Exception:
+                pass
+            self._show_welcome()
+            print(f"{C_DIM}提示: 滚轮/右侧滚动条滚动历史；鼠标直接拖动选中，Ctrl+C 复制"
+                  f"（无选中时 Ctrl+C 为中断）{C_RESET}")
+            await self._fs_session_loop(ui, loop)
+        finally:
+            ui.close_input()
+            try:
+                ui.app.exit()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(app_task, timeout=5)
+            except Exception:
+                pass
+            prompt_utils.set_modal_hook(None)
+            prompt_utils.set_suspend_hook(None)
+            set_active_ui(None)
+            ui.close_transcript()
+            ui.restore_terminal_modes()
+
+            # 退出 dump（D0-09）：--no-save 时不写 transcript、也不 dump
+            autosave = bool(getattr(self, "autosave_history", True))
+            total = 0
+            if autosave:
+                try:
+                    total = ui.dump_tail(200)
+                except Exception:
+                    total = 0
+            ui.uninstall_sink()
+            try:
+                if autosave and total > 200:
+                    p = ui.transcript_display_path()
+                    if p:
+                        sys.stdout.write(
+                            f"--- 以上为最近 200 行，完整记录: {p} ---\n")
+                    else:
+                        sys.stdout.write("--- 以上为最近 200 行 ---\n")
+                sys.stdout.write("\n再见!\n")
+                sys.stdout.flush()
+            except Exception:
+                print("\n再见!")
+
+    async def _fs_session_loop(self, ui, loop):
+        """会话循环（原 `_run_inner` 的异步版）"""
+        import asyncio
+
+        while True:
+            text = await ui.wait_input()
+            if text is None:
+                return
+            if text.lower() == "quit":
+                return
+
+            ui.set_busy(True)
+            try:
+                self._print_user_input(text)
+
+                is_command, output = await loop.run_in_executor(
+                    None, self.command_parser.execute, text)
+                if is_command or output:
+                    if output:
+                        print(f"\n{output}\n")
+                    continue
+
+                if self.llm_client and self.session:
+                    try:
+                        from cbhcli_pkg.auth import require_login
+                        if not require_login("cli", interactive=False):
+                            self._print_login_hint()
+                            continue
+                    except Exception:
+                        pass
+                    await loop.run_in_executor(
+                        None, self._handle_ai_request, text)
+                else:
+                    print(f"\n{C_DIM}当前Agent未配置模型。"
+                          f"请使用 /model 命令配置模型。{C_RESET}")
+            except KeyboardInterrupt:
+                # v5.3.1（QQ移植）：QQ 任务运行中时，Ctrl+C 优先用于中断 QQ 任务
+                if self._request_interrupt_qq():
+                    continue
+                print(f"\n\n{C_DIM}操作被中断。输入 'quit' 退出。{C_RESET}")
+            except Exception as e:
+                print(f"\n错误: {str(e)}{C_RESET}")
+            finally:
+                ui.set_busy(False)
+
     def _autosave_session(self):
         """每轮对话结束自动保存会话到 history（v5.2.6）
 
@@ -1563,7 +1814,8 @@ class CBHCLIApp:
                 # v5.3.1+（问题7）：记录工作空间（当前目录），供 Web 按路径分类
                 saved_path = self.session_history.save_session(
                     self.session.get_context_messages(), self.session.id,
-                    workspace=os.getcwd())
+                    workspace=os.getcwd(),
+                    display_messages=self.session.get_display_messages())
                 # v5.4.0：审计快照上报（读刚落盘的文件；reporter 内部去重+异步）
                 if saved_path:
                     try:
@@ -1631,6 +1883,8 @@ class CBHCLIApp:
             self.tool_executor,
             self.token_counter
         )
+        # 暴露给全屏模式的 Ctrl+C（K-17：协作式中止）
+        self._current_ai_handler = handler
 
         # 注入子Agent调度器
         handler.subagent_scheduler = self.subagent_scheduler
@@ -1700,6 +1954,7 @@ class CBHCLIApp:
                 for warn in decision.warnings:
                     print(f"{C_DIM}⚠️ 钩子: {warn}{C_RESET}")
         finally:
+            self._current_ai_handler = None
             # 每轮对话结束自动保存（v5.2.6）：正常/中断/异常出口统一落盘，
             # 应用崩溃或被 kill 时最多丢失正在生成的当前轮
             self._autosave_session()
@@ -1764,7 +2019,10 @@ class CBHCLIApp:
 
         agent = self.current_agent_name or "main"
         model_name = ""
-        if self.llm_client and hasattr(self.llm_client, 'model_name'):
+        # 显示配置名称（同一模型 ID 可配置多份不同参数，需按配置名区分）
+        if self.llm_client and hasattr(self.llm_client, 'config_name'):
+            model_name = self.llm_client.config_name
+        elif self.llm_client and hasattr(self.llm_client, 'model_name'):
             model_name = self.llm_client.model_name
         elif self.current_agent_config and self.current_agent_config.primary_model:
             model_name = self.current_agent_config.primary_model
@@ -1834,7 +2092,16 @@ class CBHCLIApp:
     
     @staticmethod
     def _get_terminal_width() -> int:
-        """获取终端宽度"""
+        """获取渲染可用宽度（v5.5.1：全屏下为主区宽度 = 终端列数 − 2）
+
+        欢迎面板等方框类输出若按终端满宽计算，最右 1~2 列会被主区折到
+        下一行左侧，导致边框错位（用户反馈"文字输出渲染窗口大小不对"）。
+        """
+        try:
+            from cbhcli_pkg.core.text_width import render_width
+            return render_width(0)
+        except Exception:
+            pass
         try:
             return os.get_terminal_size().columns
         except (ValueError, OSError):

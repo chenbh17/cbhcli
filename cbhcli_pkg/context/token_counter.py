@@ -62,7 +62,7 @@ class TokenCounter:
             return 0
             
         if self._encoder:
-            return len(self._encoder.encode(text))
+            return len(self._encoder.encode(text, disallowed_special=()))
         else:
             # 降级方案: 粗略估算
             return self._estimate_tokens(text)

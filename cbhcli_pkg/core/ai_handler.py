@@ -219,6 +219,11 @@ class AIHandler:
         # 签名: (event_type, agent_name, **data) -> None
         self._chain_event_callback: Optional[Callable] = None
 
+        # 协作式中止标志（全屏 TUI 的 Ctrl+C：工作线程收不到信号，见契约 K-17）
+        # 在「每个流式 chunk」「每轮 ReAct 开始」检查；置位后抛出 KeyboardInterrupt，
+        # 走与主线程 Ctrl+C **完全相同**的清理路径。
+        self.abort_event = threading.Event()
+
         # 根据是否为子agent选择颜色
         if is_subagent:
             self._c_hint = C_SUBAGENT_HINT
@@ -230,12 +235,18 @@ class AIHandler:
             self._c_text = C_AI_TEXT
             self._c_dim = C_DIM
             self._label = display_label
-
-        # 中断事件（QQ Bot 回调线程中运行的 AI 任务，由 CLI 主线程 Ctrl+C
-        # 通过 set() 触发中断；流式循环每 chunk 检查一次，工具循环每轮检查一次）
-        self.interrupt_event: Optional['threading.Event'] = None
+            
         # 思考内容滚动显示管理器
         self.thinking_display = ThinkingDisplay(max_lines=THINKING_MAX_LINES, label=self._label)
+
+    def abort(self) -> None:
+        """请求中止（线程安全）：由 UI 层的 Ctrl+C 调用"""
+        self.abort_event.set()
+
+    def _check_abort(self) -> None:
+        """协作式中止检查（在流式 chunk / ReAct 轮边界调用）"""
+        if self.abort_event.is_set():
+            raise KeyboardInterrupt
 
     def _emit_chain_event(self, event_type: str, **data):
         """发送链条事件到回调（Web 端 SSE 推送用）"""
@@ -265,15 +276,24 @@ class AIHandler:
             最终的AI响应
         """
         # 添加用户消息
+        # v5.5.2：解析附件（[图片:]/[文件:] 引用 + 粘贴的裸文件路径）→
+        # 图片进 multimodal images，文件保留引用文本（对齐 Web 上传逻辑）
+        try:
+            from cbhcli_pkg.core.attachments import parse_attachments
+            _content, _images = parse_attachments(user_input)
+        except Exception:
+            _content, _images = user_input, []
         user_msg = Message(
             role="user",
-            content=user_input,
-            token_count=self.token_counter.count_tokens(user_input),
+            content=_content,
+            token_count=self.token_counter.count_tokens(_content),
+            images=_images or None,
         )
         self.session.messages.append(user_msg)
 
-        # 重置失败计数
+        # 重置失败计数 + 中止标志（上一轮的中止不污染本轮）
         self._failure_counts.clear()
+        self.abort_event.clear()
 
         # 死循环检测器（每个用户请求独立）
         self._loop_tracker = ToolCallTracker()
@@ -282,17 +302,10 @@ class AIHandler:
         # v5.2.3：压缩失败冷却标记（每个用户请求独立）——失败后本请求内不再重试
         self._compress_failed_this_request = False
 
-        # 外部中断检查（QQ Bot 任务在回调线程中运行，CLI 主线程
-        # Ctrl+C 通过 interrupt_event 触发；中断后本轮任务立即结束）
-        if self.interrupt_event is not None and self.interrupt_event.is_set():
-            raise KeyboardInterrupt
-
         # --- ReAct 循环 ---
         for round_idx in range(MAX_TOOL_ROUNDS):
-            # 每轮循环开头检查外部中断
-            if self.interrupt_event is not None and self.interrupt_event.is_set():
-                raise KeyboardInterrupt
-
+            # 协作式中止（全屏 TUI 工作线程收不到 SIGINT，见契约 K-17）
+            self._check_abort()
             # 检查上下文是否接近上限，自动压缩
             self._check_and_compress_in_react(round_idx)
 
@@ -424,12 +437,8 @@ class AIHandler:
 
             stream = client.chat_stream(messages, **stream_kwargs)
             for chunk_type, content in stream:
-                # 外部中断检查（QQ 任务在回调线程运行时，CLI 主线程
-                # Ctrl+C 触发 interrupt_event → 立即中断流式读取）
-                if self.interrupt_event is not None and self.interrupt_event.is_set():
-                    stream.close()
-                    raise KeyboardInterrupt
-
+                # 协作式中止：每个 chunk 检查一次（全屏 TUI 的 Ctrl+C）
+                self._check_abort()
                 if chunk_type == "reasoning":
                     if not is_reasoning:
                         is_reasoning = True

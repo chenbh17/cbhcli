@@ -28,7 +28,6 @@ def print_help():
     print("                     cbhcli ping 192.168.1.100:28888 [--json]")
     print("  admin            启动管理服务（服务器端，需管理员主密码）")
     print("                     cbhcli admin [--port 28888] / cbhcli admin status")
-    print("")
     print("\n选项:")
     print("  --version, -v    显示版本信息")
     print("  --help, -h       显示此帮助消息")
@@ -247,7 +246,7 @@ def main():
 
     # 启动主应用
     from cbhcli_pkg.core.app import CBHCLIApp
-
+    
     try:
         app = CBHCLIApp()
         app.run()

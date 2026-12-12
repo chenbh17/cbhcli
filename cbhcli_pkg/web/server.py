@@ -121,7 +121,7 @@ def _fix_unicode_escapes(obj):
 #  FastAPI App
 # ===================================================================
 
-app = FastAPI(title="CBHCLI Web", version="5.4.2")
+app = FastAPI(title="CBHCLI Web", version="5.5.7")
 
 app.add_middleware(
     CORSMiddleware,
@@ -134,31 +134,55 @@ app.add_middleware(
 
 # ===================================================================
 #  认证系统（v5.4.0）：全局中间件 + 本机登录代理端点
+#  v5.4.4：新增页面锁（设备已登录时，浏览器需输入该账号密钥才能访问）
 # ===================================================================
 
-# 无需登录即可访问的前缀（登录端点；静态资源非 /api/ 前缀单独放行）
+# 设备未登录时可访问的前缀（登录端点；静态资源非 /api/ 前缀单独放行）
 _AUTH_FREE_PREFIXES = ("/api/auth/",)
+# 页面锁自身端点（设备已登录/未登录均放行）
+_PAGE_FREE_PREFIXES = ("/api/web_auth/",)
+# 设备已登录但页面未解锁时仍放行的端点（只读、无敏感数据；status 内部脱敏）
+_PAGE_PUBLIC_PATHS = ("/api/auth/status", "/api/auth/ping")
 
 
 def _install_auth_middleware(app):
-    """全局认证中间件：业务 API 未登录一律 401（前端捕获后显示登录视图）。
+    """全局认证中间件：设备级凭据 + 页面级凭据（页面锁，v5.4.4）。
 
-    - 放行: /api/auth/*（登录相关）与非 /api/ 路径（静态资源/页面）
-    - 凭据检查带 2s mtime 短缓存（is_logged_in_fast），几乎零开销
-    - 登录成功后中间件即时放行（下个请求即生效，无需重启）
+    两层：
+    1. 设备未登录 -> 业务 API 401 not_logged_in（前端显示登录视图，行为不变）
+    2. 设备已登录 -> 业务 API 需要页面 cookie，未解锁 401 page_locked
+       - /api/web_auth/* 放行（解锁端点）
+       - /api/auth/status、/api/auth/ping 放行（status 锁定时脱敏）
+       - 其余（含 /api/auth/login、/api/auth/logout）必须已解锁，
+         防止未解锁的浏览器覆盖设备身份或把设备踢下线
     """
 
     @app.middleware("http")
     async def _auth_middleware(request, call_next):
         try:
             path = request.url.path
-            if path.startswith(_AUTH_FREE_PREFIXES) or not path.startswith("/api/"):
-                return await call_next(request)
+            if not path.startswith("/api/"):
+                return await call_next(request)   # 静态资源 / 页面
             from cbhcli_pkg.auth import is_logged_in_fast
             if not is_logged_in_fast():
+                # 设备未登录：维持 v5.4.0 行为
+                if (path.startswith(_AUTH_FREE_PREFIXES)
+                        or path.startswith(_PAGE_FREE_PREFIXES)):
+                    return await call_next(request)
                 return JSONResponse(
                     {"error": "not_logged_in",
                      "message": "本机未登录 cbhcli，请在登录界面完成登录"},
+                    status_code=401)
+
+            # 设备已登录：页面锁
+            if (path.startswith(_PAGE_FREE_PREFIXES)
+                    or path in _PAGE_PUBLIC_PATHS):
+                return await call_next(request)
+            from cbhcli_pkg.web import page_auth
+            if not page_auth.is_unlocked(request.cookies):
+                return JSONResponse(
+                    {"error": "page_locked",
+                     "message": "需要输入认证密钥解锁本页面"},
                     status_code=401)
         except Exception:
             pass  # 认证系统故障绝不影响 Web 服务
@@ -168,13 +192,25 @@ def _install_auth_middleware(app):
 # ---- 本机登录代理端点（浏览器内完成登录，无需命令行） ----
 
 @app.get("/api/auth/status")
-def auth_status_endpoint():
-    """本机登录状态（前端启动时判断显示登录视图或主界面）。"""
+def auth_status_endpoint(request: Request):
+    """本机登录状态（前端启动时判断显示登录视图或主界面）。
+
+    v5.4.4：页面锁未解锁时只返回最小信息（不暴露身份/策略信息）。
+    """
     try:
         from cbhcli_pkg.auth import auth_status
         st = auth_status()
     except Exception as e:
         return {"logged_in": False, "error": str(e)}
+    # v5.4.4：页面锁未解锁 -> 脱敏
+    try:
+        from cbhcli_pkg.web import page_auth
+        if page_auth.gate_enabled() and not page_auth.is_unlocked(request.cookies):
+            return {"logged_in": bool(st.get("logged_in")),
+                    "expired": bool(st.get("expired")),
+                    "page_locked": True}
+    except Exception:
+        pass
     # 在线状态：尽力探测（异步意义不大，短超时）
     online = False
     try:
@@ -245,10 +281,94 @@ async def auth_logout_endpoint():
     try:
         from cbhcli_pkg.auth.login_cmd import perform_logout
         result = perform_logout()
+        # v5.4.4：设备登出 -> 全部页面会话一并失效
+        try:
+            from cbhcli_pkg.web import page_auth
+            page_auth.revoke_all()
+        except Exception:
+            pass
         return {"ok": True, "message": result.get("message", "已退出登录")}
     except Exception as e:
         return JSONResponse({"ok": False, "error": "server_error",
                              "message": str(e)}, status_code=500)
+
+
+# ---- 页面锁端点（v5.4.4）：浏览器输入密钥解锁 Web 页面 ----
+
+def _page_client_ip(request: Request) -> str:
+    """页面解锁限流用客户端 IP（X-Forwarded-For 优先）。"""
+    try:
+        fwd = request.headers.get("x-forwarded-for", "")
+        if fwd:
+            return fwd.split(",")[0].strip()
+        return request.client.host if request.client else ""
+    except Exception:
+        return ""
+
+
+@app.get("/api/web_auth/status")
+def web_auth_status_endpoint(request: Request):
+    """页面锁状态：gate_enabled / unlocked（未解锁不返回身份信息）。"""
+    try:
+        from cbhcli_pkg.web import page_auth
+        return page_auth.status(request.cookies)
+    except Exception as e:
+        return {"gate_enabled": False, "unlocked": True, "error": str(e)}
+
+
+@app.post("/api/web_auth/login")
+async def web_auth_login_endpoint(req: Request):
+    """页面解锁：验证【本机当前登录账号】的认证密钥，成功后写 HttpOnly cookie。
+
+    - 设备未登录 -> ok=False, error=not_logged_in（前端应显示设备登录视图）
+    - 密钥属于其他账号 -> ok=False, error=wrong_user
+    - 成功 -> Set-Cookie（session cookie，关闭浏览器失效；服务端 24h 滑动过期）
+    """
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    key = (body or {}).get("key", "") or ""
+    try:
+        from cbhcli_pkg.web import page_auth
+        result = page_auth.unlock(key, ip=_page_client_ip(req))
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": "server_error",
+                             "message": str(e)}, status_code=200)
+    if not result.get("ok"):
+        return JSONResponse({"ok": False,
+                             "error": result.get("error", "invalid_key"),
+                             "message": result.get("message", "")},
+                            status_code=200)
+    token = result.pop("token", "")
+    resp = JSONResponse({"ok": True, "user": result.get("user") or {},
+                         "ttl_seconds": result.get("ttl_seconds", 0)})
+    resp.set_cookie(
+        key=page_auth.COOKIE_NAME, value=token,
+        max_age=None,                       # session cookie：关闭浏览器失效
+        httponly=True,
+        samesite="lax",
+        path="/",
+        secure=(req.url.scheme == "https"),
+    )
+    return resp
+
+
+@app.post("/api/web_auth/logout")
+def web_auth_logout_endpoint(request: Request):
+    """锁定此浏览器：吊销页面会话 + 清 cookie。"""
+    try:
+        from cbhcli_pkg.web import page_auth
+        page_auth.revoke_session(page_auth.token_from_cookie(request.cookies))
+    except Exception:
+        pass
+    resp = JSONResponse({"ok": True})
+    try:
+        from cbhcli_pkg.web import page_auth
+        resp.delete_cookie(key=page_auth.COOKIE_NAME, path="/")
+    except Exception:
+        pass
+    return resp
 
 
 # ===================================================================
@@ -748,6 +868,7 @@ class WebChatSession:
         self.run_seq = 0                               # 会话内单调递增事件序号（跨运行不重置）
         self.run_min_seq = 0                           # 日志裁剪后仍可回放的最小 seq-1
         self.run_start_msg_count = 0                   # 本次运行首条用户消息的下标（运行中导出消息截断到此）
+        self.run_start_display_count = 0               # 显示层同语义下标（v5.5.1：导出用 display_messages）
         self.subscribers: list = []                    # 订阅者队列（asyncio.Queue，每个 WebSocket 一个）
         self.respond_waiting = False                   # 是否正等待前端应答（工具确认/ask_user）
         self.last_active_ts: float = 0.0               # 最近一次运行时间戳（空闲会话驱逐排序用）
@@ -1083,12 +1204,15 @@ class WebChatSession:
     def export_messages(self, limit: Optional[int] = None) -> list[dict]:
         """导出为前端可恢复的展示结构（assistant 消息聚合 tool 结果）。
 
-        limit（v5.2.9）：会话正在后台运行时传 run_start_msg_count，
+        limit（v5.2.9）：会话正在后台运行时传 run_start_display_count，
         截断掉本次运行中已产生的消息--这部分由 WebSocket 事件日志回放
         渲染（含正在流式输出的内容），避免双份展示。
+
+        v5.5.1 迭代：导出**显示层** display_messages（压缩后仍是压缩前
+        的完整对话）——上下文压缩只影响发给模型的 messages，界面不消失。
         """
         result = []
-        messages = self.session.messages
+        messages = self.session.display_messages or self.session.messages
         if limit is not None and limit >= 0:
             messages = messages[:limit]
         for m in messages:
@@ -2529,12 +2653,16 @@ def _broadcast_global(payload: dict) -> None:
 
 
 def _live_export_limit(cs: 'WebChatSession') -> Optional[int]:
-    """会话运行中导出消息时的截断下标（当前运行的消息由事件回放渲染）。"""
+    """会话运行中导出消息时的截断下标（当前运行的消息由事件回放渲染）。
+
+    v5.5.1 迭代：导出改用显示层 display_messages，截断下标也必须是
+    显示层的 run_start_display_count（压缩后两层长度不同，不能混用）。
+    """
     if cs is not None and getattr(cs, "run_active", False):
-        # v5.2.9 修复：第一轮运行时 run_start_msg_count=0，旧写法
+        # v5.2.9 修复：第一轮运行时 run_start=0，旧写法
         # `n or None` 把"截断到 0 条"错误变成"不截断"——全量导出含本轮
         # user 消息，与 WS 回放的 run_start 事件双份渲染。0 也是有效截断。
-        return max(0, int(getattr(cs, "run_start_msg_count", 0) or 0))
+        return max(0, int(getattr(cs, "run_start_display_count", 0) or 0))
     return None
 
 
@@ -2566,6 +2694,9 @@ def _start_background_run(cs: 'WebChatSession', user_message: str) -> None:
     # 本次运行首条用户消息是最后一条消息：导出历史时截断到它之前，
     # 该消息及后续由事件日志回放渲染（保证多浏览器一致）
     cs.run_start_msg_count = max(0, len(cs.session.messages) - 1)
+    # 显示层同语义下标（v5.5.1：压缩后两层长度不同，导出截断用这个）
+    cs.run_start_display_count = max(
+        0, len(cs.session.display_messages or cs.session.messages) - 1)
     _publish_event(cs, {
         "type": "run_start",
         "session_id": cs.session.id,
@@ -2750,6 +2881,15 @@ async def ws_endpoint(websocket: WebSocket):
       {"type": "notice", data: {...}}                   全局通知（会话状态等）
       {"type": "pong"}
     """
+    # v5.4.4：页面锁（HTTP 中间件不覆盖 WebSocket，必须单独校验）
+    try:
+        from cbhcli_pkg.web import page_auth
+        if page_auth.gate_enabled() and not page_auth.is_unlocked(websocket.cookies):
+            await websocket.accept()
+            await websocket.close(code=4401, reason="page_locked")
+            return
+    except Exception:
+        pass
     await websocket.accept()
     client = _WsClient(websocket)
     _ws_clients.add(client)
@@ -3038,7 +3178,8 @@ def _autosave_web_session(cs: "WebChatSession") -> None:
                 _saved = SessionHistoryManager(cfg.workspace_path).save_session(
                     cs.session.get_context_messages(), cs.session.id,
                     workspace=getattr(cs, "workspace", "") or "",
-                    title=getattr(cs, "custom_title", "") or "")
+                    title=getattr(cs, "custom_title", "") or "",
+                    display_messages=cs.session.get_display_messages())
                 # v5.4.0：审计快照上报（读刚落盘的文件；reporter 内部去重+异步）
                 if _saved:
                     try:
@@ -4283,6 +4424,14 @@ def _load_session_core(agent_name: str, model_name: str, filename: str):
             tool_calls=msg.get("tool_calls"),
             reasoning_content=msg.get("reasoning_content"),
         )
+    # 显示层历史（v5.5.1 迭代）：优先用落盘的 display_messages（压缩前
+    # 完整对话）；旧文件无该字段时保持上面加载循环同步镜像的显示层
+    _disp = data.get("display_messages")
+    if _disp:
+        try:
+            cs.session.set_display_messages(_disp)
+        except Exception:
+            pass
     _chat_sessions[key] = cs
     _register_session(cs)
     import time as _time
@@ -4859,7 +5008,8 @@ async def session_rename(req: Request):
         if cfg:
             SessionHistoryManager(cfg.workspace_path).save_session(
                 live.session.get_context_messages(), live.session.id,
-                workspace=getattr(live, "workspace", "") or "", title=title)
+                workspace=getattr(live, "workspace", "") or "", title=title,
+                display_messages=live.session.get_display_messages())
     _broadcast_global({"type": "sessions_changed"})
     return {"message": "已重命名"}
 
@@ -4926,7 +5076,8 @@ async def session_copy(req: Request):
         history_mgr.save_session(
             live.session.get_context_messages(), new_id,
             workspace=getattr(live, "workspace", "") or "",
-            title=getattr(live, "custom_title", "") or "")
+            title=getattr(live, "custom_title", "") or "",
+            display_messages=live.session.get_display_messages())
         return {"message": "已复制", "new_id": new_id}
     if not filename:
         raise HTTPException(400, "缺少 filename")
@@ -4937,7 +5088,8 @@ async def session_copy(req: Request):
     history_mgr.save_session(
         data.get("messages", []), new_id,
         workspace=data.get("workspace", "") or "",
-        title=data.get("title", "") or "")
+        title=data.get("title", "") or "",
+        display_messages=data.get("display_messages"))
     return {"message": "已复制", "new_id": new_id}
 
 
@@ -5226,12 +5378,15 @@ def run_server(port: int = 18888, host: str = "0.0.0.0"):
     from cbhcli_pkg import __version__
     print(f"CBHCLI Web v{__version__}")
 
-    # 未登录提示（服务照常启动，页面内完成登录）
+    # 未登录提示（服务照常启动，页面内完成登录）；已登录则提示页面锁
     try:
         from cbhcli_pkg.auth import is_logged_in_fast
         if not is_logged_in_fast():
-            print("🔐 本机尚未登录 cbhcli — 请在打开的页面中完成登录，"
+            print("● 本机尚未登录 cbhcli — 请在打开的页面中完成登录，"
                   "或运行 cbhcli login")
+        else:
+            print("● Web 页面已启用访问密钥验证 — 浏览器首次访问需输入"
+                  "本机登录账号的认证密钥解锁（24 小时无操作后重新验证）")
     except Exception:
         pass
 
